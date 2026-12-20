@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="380" viewBox="0 0 1280 380">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a0e13"/>
+      <stop offset="1" stop-color="#0e151c"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4fd1c5" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#4fd1c5" stop-opacity="0.7"/>
+      <stop offset="1" stop-color="#4fd1c5" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1b2733" stroke-width="1"/>
+    </pattern>
+    <radialGradient id="glow" cx="0.72" cy="0.5" r="0.55">
+      <stop offset="0" stop-color="#4fd1c5" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#4fd1c5" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1280" height="380" fill="url(#bg)"/>
+  <rect width="1280" height="380" fill="url(#grid)" opacity="0.55"/>
+  <rect width="1280" height="380" fill="url(#glow)"/>
+  <rect x="0" y="0" width="1280" height="2" fill="url(#edge)"/>
+
+  <g font-family="'DejaVu Sans Mono', 'SF Mono', Menlo, Consolas, monospace">
+    <circle cx="70" cy="80" r="6" fill="#4fd1c5"/>
+    <text x="88" y="86" font-size="15" letter-spacing="4" fill="#6b8194">github.com/mrofcodyx/lowtide</text>
+
+    <text x="64" y="182" font-size="112" font-weight="700" letter-spacing="-2" fill="#e6edf3">lowtide</text>
+    <text x="70" y="226" font-size="18" letter-spacing="6" fill="#4fd1c5">LINUX POST-EXPLOITATION FRAMEWORK</text>
+
+    <text x="70" y="286" font-size="16" fill="#8ba3b5">single binary</text>
+    <text x="248" y="286" font-size="16" fill="#2c3e4d">/</text>
+    <text x="278" y="286" font-size="16" fill="#8ba3b5">zero dependencies</text>
+    <text x="500" y="286" font-size="16" fill="#2c3e4d">/</text>
+    <text x="530" y="286" font-size="16" fill="#8ba3b5">sealed transport</text>
+    <text x="708" y="286" font-size="16" fill="#2c3e4d">/</text>
+    <text x="738" y="286" font-size="16" fill="#8ba3b5">long-poll C2</text>
+    <text x="890" y="286" font-size="16" fill="#2c3e4d">/</text>
+    <text x="920" y="286" font-size="16" fill="#8ba3b5">socks5 pivot</text>
+
+    <text x="70" y="336" font-size="15" fill="#4a6070">$</text>
+    <text x="92" y="336" font-size="15" fill="#c9d7e3">lowtide op --server http://127.0.0.1:8433 --key lowtide.key</text>
+    <rect x="874" y="323" width="9" height="16" fill="#4fd1c5">
+      <animate attributeName="opacity" values="1;1;0;0;1" keyTimes="0;0.45;0.5;0.95;1" dur="1.4s" repeatCount="indefinite"/>
+    </rect>
+  </g>
+
+  <g transform="translate(880,62)" font-family="'DejaVu Sans Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="13">
+    <rect x="0" y="0" width="330" height="172" rx="8" fill="#0c1319" stroke="#1e2d3a"/>
+    <rect x="0" y="0" width="330" height="30" rx="8" fill="#101920"/>
+    <circle cx="18" cy="15" r="4" fill="#2a3b4a"/>
+    <circle cx="32" cy="15" r="4" fill="#2a3b4a"/>
+    <circle cx="46" cy="15" r="4" fill="#2a3b4a"/>
+    <text x="70" y="20" fill="#5d7688">agents</text>
+    <text x="16" y="56" fill="#4a6070">ID            HOST       STATE</text>
+    <text x="16" y="80" fill="#c9d7e3">b0x-a19f      websrv01</text>
+    <text x="196" y="80" fill="#4fd1c5">online</text>
+    <text x="16" y="104" fill="#c9d7e3">b0x-77c2      jump02</text>
+    <text x="196" y="104" fill="#4fd1c5">online</text>
+    <text x="16" y="128" fill="#c9d7e3">b0x-31de      db03</text>
+    <text x="196" y="128" fill="#f0a35e">idle</text>
+    <text x="16" y="154" fill="#4fd1c5">lowtide[b0x-a19f]&gt;</text>
+    <text x="150" y="154" fill="#c9d7e3">run id</text>
+  </g>
+</svg>
