@@ -18,7 +18,10 @@ import (
 	"github.com/mrofcodyx/lowtide/internal/proto"
 )
 
-const maxGet = 32 << 20
+const (
+	maxCat   = 8 << 20
+	maxChunk = 1 << 20 // largest single get/putchunk payload
+)
 
 func (a *Agent) modLs(args map[string]any) *proto.Result {
 	dir := proto.ArgString(args, "path")
@@ -65,7 +68,7 @@ func (a *Agent) modCat(args map[string]any) *proto.Result {
 		return &proto.Result{OK: false, Error: "cat: path required"}
 	}
 	limit := proto.ArgInt(args, "max", 2<<20)
-	if limit <= 0 || limit > maxGet {
+	if limit <= 0 || limit > maxCat {
 		limit = 2 << 20
 	}
 	f, err := os.Open(path)
@@ -91,14 +94,49 @@ func (a *Agent) modCat(args map[string]any) *proto.Result {
 	return &proto.Result{OK: true, Stdout: string(data), Data: map[string]any{"encoding": "text", "size": len(data), "truncated": truncated}}
 }
 
+// modGetMeta returns size, mode and whole-file sha256 so the operator can
+// verify a chunked download.
+func (a *Agent) modGetMeta(args map[string]any) *proto.Result {
+	path := proto.ArgString(args, "path")
+	if path == "" {
+		return &proto.Result{OK: false, Error: "getmeta: path required"}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return &proto.Result{OK: false, Error: err.Error()}
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return &proto.Result{OK: false, Error: err.Error()}
+	}
+	if fi.IsDir() {
+		return &proto.Result{OK: false, Error: "getmeta: is a directory"}
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return &proto.Result{OK: false, Error: err.Error()}
+	}
+	return &proto.Result{OK: true, Data: map[string]any{
+		"name": filepath.Base(path), "size": fi.Size(), "mode": lsMode(fi.Mode()),
+		"mtime": fi.ModTime().Format(time.RFC3339), "sha256": hex.EncodeToString(h.Sum(nil)),
+	}}
+}
+
+// modGet returns one chunk of a file: args path, offset, size (capped at
+// 1 MiB). eof is true when the returned chunk reaches the end of the file.
 func (a *Agent) modGet(args map[string]any) *proto.Result {
 	path := proto.ArgString(args, "path")
 	if path == "" {
 		return &proto.Result{OK: false, Error: "get: path required"}
 	}
-	limit := proto.ArgInt(args, "max", maxGet)
-	if limit <= 0 || limit > maxGet {
-		limit = maxGet
+	offset := int64(proto.ArgInt(args, "offset", 0))
+	size := proto.ArgInt(args, "size", 512<<10)
+	if size <= 0 || size > maxChunk {
+		size = 512 << 10
+	}
+	if offset < 0 {
+		return &proto.Result{OK: false, Error: "get: negative offset"}
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -112,32 +150,52 @@ func (a *Agent) modGet(args map[string]any) *proto.Result {
 	if fi.IsDir() {
 		return &proto.Result{OK: false, Error: "get: is a directory"}
 	}
-	if fi.Size() > int64(limit) {
-		return &proto.Result{OK: false, Error: fmt.Sprintf("get: %d bytes exceeds cap %d", fi.Size(), limit)}
+	total := fi.Size()
+	if offset > total {
+		return &proto.Result{OK: false, Error: "get: offset beyond end of file"}
 	}
-	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
-	if err != nil {
-		return &proto.Result{OK: false, Error: err.Error()}
+	buf := make([]byte, size)
+	n, rerr := f.ReadAt(buf, offset)
+	if rerr != nil && rerr != io.EOF {
+		return &proto.Result{OK: false, Error: rerr.Error()}
 	}
-	sum := sha256.Sum256(data)
+	eof := offset+int64(n) >= total
 	return &proto.Result{OK: true, Data: map[string]any{
-		"name": filepath.Base(path), "size": len(data), "sha256": hex.EncodeToString(sum[:]),
-		"encoding": "base64", "data": base64.StdEncoding.EncodeToString(data),
+		"offset": offset, "n": n, "size": total, "eof": eof,
+		"data": base64.StdEncoding.EncodeToString(buf[:n]),
 	}}
 }
 
-func (a *Agent) modPut(args map[string]any) *proto.Result {
+// modPutChunk writes one chunk of an upload at offset into <path>.ltpart.
+// start truncates the partial file; final fsyncs, chmods, hashes and renames
+// it over the destination. args: path, name, offset, data, mode, start, final.
+func (a *Agent) modPutChunk(args map[string]any) *proto.Result {
 	path := proto.ArgString(args, "path")
-	b64 := proto.ArgString(args, "data")
-	if path == "" || b64 == "" {
-		return &proto.Result{OK: false, Error: "put: path and data required"}
+	if path == "" {
+		return &proto.Result{OK: false, Error: "putchunk: path required"}
 	}
+	name := proto.ArgString(args, "name")
+	if name == "" {
+		name = "upload.bin"
+	}
+	if strings.HasSuffix(path, "/") {
+		path = filepath.Join(path, name)
+	} else if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+		path = filepath.Join(path, name)
+	}
+	b64 := proto.ArgString(args, "data")
 	data, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
-		return &proto.Result{OK: false, Error: "put: bad base64"}
+		return &proto.Result{OK: false, Error: "putchunk: bad base64"}
 	}
-	if len(data) > maxGet {
-		return &proto.Result{OK: false, Error: "put: payload exceeds cap"}
+	if len(data) > maxChunk {
+		return &proto.Result{OK: false, Error: fmt.Sprintf("putchunk: chunk %d exceeds 1 MiB", len(data))}
+	}
+	offset := int64(proto.ArgInt(args, "offset", 0))
+	start := proto.ArgBool(args, "start")
+	final := proto.ArgBool(args, "final")
+	if offset < 0 {
+		return &proto.Result{OK: false, Error: "putchunk: negative offset"}
 	}
 	mode := os.FileMode(0o644)
 	if s := proto.ArgString(args, "mode"); s != "" {
@@ -145,34 +203,64 @@ func (a *Agent) modPut(args map[string]any) *proto.Result {
 			mode = os.FileMode(n)
 		}
 	}
-	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
-		path = filepath.Join(path, filepath.Base(proto.ArgString(args, "name")))
+	part := path + ".ltpart"
+	flags := os.O_CREATE | os.O_WRONLY
+	if start {
+		flags |= os.O_TRUNC
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".lt-*")
+	f, err := os.OpenFile(part, flags, 0o600)
 	if err != nil {
 		return &proto.Result{OK: false, Error: err.Error()}
 	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
+	fail := func(err error) *proto.Result {
+		f.Close()
 		return &proto.Result{OK: false, Error: err.Error()}
 	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
+	st, err := f.Stat()
+	if err != nil {
+		return fail(err)
+	}
+	if st.Size() != offset {
+		return fail(fmt.Errorf("putchunk: offset %d does not match partial size %d", offset, st.Size()))
+	}
+	if _, err := f.WriteAt(data, offset); err != nil {
+		return fail(err)
+	}
+	end := offset + int64(len(data))
+	if !final {
+		if err := f.Close(); err != nil {
+			return &proto.Result{OK: false, Error: err.Error()}
+		}
+		return &proto.Result{OK: true, Data: map[string]any{"offset": end, "text": "ok", "finalized": false}}
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
 		return &proto.Result{OK: false, Error: err.Error()}
 	}
-	if err := os.Chmod(tmpName, mode); err != nil {
-		os.Remove(tmpName)
+	if err := os.Chmod(part, mode); err != nil {
+		os.Remove(part)
 		return &proto.Result{OK: false, Error: err.Error()}
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		os.Remove(tmpName)
+	h := sha256.New()
+	pf, err := os.Open(part)
+	if err != nil {
+		os.Remove(part)
 		return &proto.Result{OK: false, Error: err.Error()}
 	}
-	sum := sha256.Sum256(data)
-	return &proto.Result{OK: true, Stdout: fmt.Sprintf("wrote %s (%d bytes)\n", path, len(data)), Data: map[string]any{
-		"path": path, "size": len(data), "sha256": hex.EncodeToString(sum[:]),
+	if _, err := io.Copy(h, pf); err != nil {
+		pf.Close()
+		os.Remove(part)
+		return &proto.Result{OK: false, Error: err.Error()}
+	}
+	pf.Close()
+	if err := os.Rename(part, path); err != nil {
+		os.Remove(part)
+		return &proto.Result{OK: false, Error: err.Error()}
+	}
+	return &proto.Result{OK: true, Stdout: fmt.Sprintf("wrote %s (%d bytes)\n", path, end), Data: map[string]any{
+		"path": path, "size": end, "sha256": hex.EncodeToString(h.Sum(nil)), "finalized": true,
 	}}
 }
 

@@ -4,13 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
-	"fmt"
 	"io"
 	"net"
 	"sync"
 	"time"
-
-	"github.com/mrofcodyx/lowtide/internal/proto"
 )
 
 // SocksProxy is a local SOCKS5 listener that forwards CONNECT requests
@@ -173,6 +170,9 @@ func (p *SocksProxy) handle(c net.Conn) {
 				done <- struct{}{}
 				return
 			}
+			if msg.Kind != "" && msg.Kind != "data" {
+				continue
+			}
 			if msg.Data == "" {
 				continue
 			}
@@ -190,6 +190,4 @@ func (p *SocksProxy) handle(c net.Conn) {
 	<-done
 	c.Close()
 	_ = p.client.TunnelClose(context.Background(), tid)
-	_ = fmt.Sprint // keep fmt for debug builds
-	_ = proto.Version
 }

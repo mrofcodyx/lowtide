@@ -1,6 +1,7 @@
 // Package proto defines the wire format shared by the lowtide server, agent
 // and operator client: AES-256-GCM sealed JSON envelopes over plain HTTP
-// request/response bodies, with separate keys per direction.
+// request/response bodies, with per-agent keys and separate keys per
+// direction, plus replay and clock-skew metadata bound into the AAD.
 package proto
 
 import (
@@ -9,19 +10,28 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
-// Key is the 32-byte pre-shared master key.
+// MaxSkew is the accepted difference between an envelope timestamp and the
+// receiver clock.
+const MaxSkew = 10 * time.Minute
+
+// Key is a 32-byte key: the master key for server and operator, or a derived
+// per-agent key inside an agent.
 type Key [32]byte
 
 // ParseKey accepts 64 hex characters (whitespace trimmed).
@@ -39,7 +49,7 @@ func ParseKey(s string) (Key, error) {
 	return k, nil
 }
 
-// NewKey returns a random master key.
+// NewKey returns a random key.
 func NewKey() (Key, error) {
 	var k Key
 	_, err := rand.Read(k[:])
@@ -64,8 +74,18 @@ func LoadKeyFile(path string) (Key, error) {
 	return Key{}, errors.New("empty key file")
 }
 
-// direction keys: one per direction so nonces never collide across
-// (agent->server) and (server->agent) traffic.
+// AgentKey derives the per-agent key from the master key and the agent id.
+// An agent only ever holds this derived key; the master key stays on the
+// server and the operator workstation.
+func (k Key) AgentKey(id string) Key {
+	m := hmac.New(sha256.New, k[:])
+	m.Write([]byte("lowtide/agent/" + id))
+	var out Key
+	copy(out[:], m.Sum(nil))
+	return out
+}
+
+// sub derives a direction key from whichever key space k belongs to.
 func (k Key) sub(label string) []byte {
 	m := hmac.New(sha256.New, k[:])
 	m.Write([]byte("lowtide/" + label))
@@ -80,16 +100,24 @@ func (k Key) aead(label string) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-// Envelope is what travels on the wire.
+// Envelope is what travels on the wire. ID is the agent id for /v1/agent/*
+// traffic and empty for operator endpoints. T is a unix timestamp bound into
+// the AEAD additional data together with the label and the id.
 type Envelope struct {
-	V string `json:"v"`
-	N string `json:"n"` // base64 nonce
-	D string `json:"d"` // base64 ciphertext
+	V  string `json:"v"`
+	ID string `json:"id,omitempty"`
+	T  int64  `json:"t"`
+	N  string `json:"n"` // base64 nonce
+	D  string `json:"d"` // base64 ciphertext
 }
 
-// Seal marshals v, encrypts it under the label ("a2s", "s2a" or "op") and
-// returns JSON bytes of the envelope.
-func Seal(key Key, label string, v any) ([]byte, error) {
+func aad(label, id string, t int64) []byte {
+	return []byte("lowtide|" + label + "|" + id + "|" + strconv.FormatInt(t, 10))
+}
+
+// Seal marshals v, encrypts it under key+label for id and returns JSON bytes
+// of the envelope.
+func Seal(key Key, label, id string, v any) ([]byte, error) {
 	aead, err := key.aead(label)
 	if err != nil {
 		return nil, err
@@ -102,20 +130,31 @@ func Seal(key Key, label string, v any) ([]byte, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	ct := aead.Seal(nil, nonce, plain, []byte(label))
-	env := Envelope{V: Version, N: base64.StdEncoding.EncodeToString(nonce), D: base64.StdEncoding.EncodeToString(ct)}
+	t := time.Now().Unix()
+	ct := aead.Seal(nil, nonce, plain, aad(label, id, t))
+	env := Envelope{
+		V: Version, ID: id, T: t,
+		N: base64.StdEncoding.EncodeToString(nonce),
+		D: base64.StdEncoding.EncodeToString(ct),
+	}
 	return json.Marshal(env)
 }
 
-// Open decrypts an envelope and unmarshals the plaintext into out.
-func Open(key Key, label string, body []byte, out any) error {
+// ParseEnvelope parses the envelope without opening it.
+func ParseEnvelope(body []byte) (Envelope, error) {
+	var env Envelope
+	if err := json.Unmarshal(body, &env); err != nil || env.D == "" || env.N == "" {
+		return env, errors.New("bad envelope")
+	}
+	return env, nil
+}
+
+// Open decrypts env with key+label and unmarshals the plaintext into out.
+// env.ID and env.T are authenticated as additional data.
+func OpenEnv(key Key, label string, env Envelope, out any) error {
 	aead, err := key.aead(label)
 	if err != nil {
 		return err
-	}
-	var env Envelope
-	if err := json.Unmarshal(body, &env); err != nil || env.D == "" || env.N == "" {
-		return errors.New("bad envelope")
 	}
 	nonce, err := base64.StdEncoding.DecodeString(env.N)
 	if err != nil || len(nonce) != aead.NonceSize() {
@@ -125,7 +164,7 @@ func Open(key Key, label string, body []byte, out any) error {
 	if err != nil {
 		return errors.New("bad ciphertext")
 	}
-	plain, err := aead.Open(nil, nonce, ct, []byte(label))
+	plain, err := aead.Open(nil, nonce, ct, aad(label, env.ID, env.T))
 	if err != nil {
 		return errors.New("authentication failed")
 	}
@@ -133,6 +172,56 @@ func Open(key Key, label string, body []byte, out any) error {
 		return nil
 	}
 	return json.Unmarshal(plain, out)
+}
+
+// Open parses body as an envelope for id, decrypts it and unmarshals into out.
+func Open(key Key, label, id string, body []byte, out any) error {
+	env, err := ParseEnvelope(body)
+	if err != nil {
+		return err
+	}
+	if env.ID != id {
+		return errors.New("envelope id mismatch")
+	}
+	return OpenEnv(key, label, env, out)
+}
+
+// Fresh reports whether timestamp t is within MaxSkew of now.
+func Fresh(t int64, now time.Time) bool {
+	d := now.Sub(time.Unix(t, 0))
+	if d < 0 {
+		d = -d
+	}
+	return d <= MaxSkew
+}
+
+// ClientTLS builds a TLS client configuration. With a non-empty fingerprint
+// (hex sha256 of the server's DER certificate) the peer certificate is pinned
+// and chain verification is skipped; otherwise the system roots are used
+// unless insecure is set.
+func ClientTLS(insecure bool, fingerprint string) (*tls.Config, error) {
+	fp := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(fingerprint, "sha256:")))
+	if fp == "" {
+		return &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: insecure}, nil
+	}
+	want, err := hex.DecodeString(fp)
+	if err != nil || len(want) != sha256.Size {
+		return nil, errors.New("tls fingerprint must be 64 hex chars (sha256 of the DER certificate)")
+	}
+	return &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: true, // replaced by the pin check in VerifyPeerCertificate
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			if len(raw) == 0 {
+				return errors.New("no peer certificate")
+			}
+			sum := sha256.Sum256(raw[0])
+			if subtle.ConstantTimeCompare(sum[:], want) != 1 {
+				return errors.New("certificate fingerprint mismatch")
+			}
+			return nil
+		},
+	}, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -167,11 +256,11 @@ type Result struct {
 	Error  string         `json:"error,omitempty"`
 }
 
-// BeaconReq is agent -> server on every poll cycle.
+// BeaconReq is agent -> server on every poll cycle. Results no longer ride
+// the beacon; they are pushed as soon as a task finishes.
 type BeaconReq struct {
-	Beacon  Beacon   `json:"beacon"`
-	Results []Result `json:"results,omitempty"`
-	Wait    string   `json:"wait,omitempty"`
+	Beacon Beacon `json:"beacon"`
+	Wait   string `json:"wait,omitempty"`
 }
 
 // BeaconResp is server -> agent.
@@ -179,16 +268,31 @@ type BeaconResp struct {
 	Tasks []Task `json:"tasks,omitempty"`
 }
 
+// ResultPush is agent -> server, sent out of band of the beacon so results
+// are delivered the moment a task completes. The server acknowledges every
+// task id it accepted; unacknowledged results stay queued in the agent.
+type ResultPush struct {
+	Results []Result `json:"results"`
+}
+
+type ResultPushResp struct {
+	Ack []string `json:"ack,omitempty"`
+}
+
 type Ack struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
 }
 
-// TMsg is one chunk on a tunnel. Wait is only used on down polls.
+// TMsg is one frame on a tunnel (TCP pivot or PTY session).
+// Kind is "" or "data" for payload, "resize" for PTY window changes (cols,
+// rows) and "close" for an explicit teardown. EOF signals a half-close.
 type TMsg struct {
 	TunnelID string `json:"t"`
-	AgentID  string `json:"a,omitempty"`
+	Kind     string `json:"k,omitempty"`
 	Data     string `json:"d,omitempty"`
+	Cols     int    `json:"c,omitempty"`
+	Rows     int    `json:"r,omitempty"`
 	EOF      bool   `json:"e,omitempty"`
 	Err      string `json:"err,omitempty"`
 	Wait     string `json:"w,omitempty"`
@@ -240,9 +344,10 @@ type OpResultResp struct {
 }
 
 type OpTunnelOpenReq struct {
-	AgentID string `json:"agent_id"`
-	Host    string `json:"host"`
-	Port    int    `json:"port"`
+	AgentID string         `json:"agent_id"`
+	Host    string         `json:"host"` // hostname, IP or the sentinel "pty"
+	Port    int            `json:"port"`
+	Args    map[string]any `json:"args,omitempty"`
 }
 
 type OpTunnelOpenResp struct {
@@ -259,7 +364,7 @@ func EncodeB64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
 func DecodeB64(s string) ([]byte, error) { return base64.StdEncoding.DecodeString(s) }
 
-// Args helpers used by the agent.
+// Args helpers used by the agent and operator.
 func ArgString(m map[string]any, k string) string {
 	if m == nil {
 		return ""
@@ -283,6 +388,8 @@ func ArgInt(m map[string]any, k string, def int) int {
 			return int(n)
 		case int:
 			return n
+		case int64:
+			return int(n)
 		case json.Number:
 			if i, err := n.Int64(); err == nil {
 				return int(i)

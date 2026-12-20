@@ -42,7 +42,7 @@ func (a *Agent) persistPaths(name string) (destDir, binPath, keyPath, marker str
 
 func (a *Agent) launcherCommand(name string) (destDir, binPath, keyPath, line string) {
 	destDir, binPath, keyPath, _ = a.persistPaths(name)
-	line = fmt.Sprintf("%s agent --server %s --key %s --quiet", shquote(binPath), shquote(a.cfg.Server), shquote(keyPath))
+	line = fmt.Sprintf("%s agent --server %s --agent-key-file %s --id %s --quiet", shquote(binPath), shquote(a.cfg.Server), shquote(keyPath), shquote(a.id))
 	return
 }
 

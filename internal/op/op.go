@@ -1,6 +1,6 @@
 // Package op implements the operator client: an encrypted JSON client for
-// the server API, an interactive console, and a local SOCKS5 proxy that
-// tunnels TCP through a selected agent.
+// the server API, an interactive console, a local SOCKS5 proxy that tunnels
+// TCP through a selected agent, and a PTY session driver.
 package op
 
 import (
@@ -17,31 +17,45 @@ import (
 )
 
 type Config struct {
-	Server   string
-	Key      proto.Key
-	Token    string
-	Insecure bool
+	Server         string
+	Key            proto.Key
+	Token          string
+	Insecure       bool
+	TLSFingerprint string
+	NoProxy        bool
+	UserAgent      string
 }
 
 type Client struct {
 	cfg Config
 	hc  *http.Client
+	ua  string
 }
 
 func New(cfg Config) *Client {
 	cfg.Server = strings.TrimRight(cfg.Server, "/")
+	tlsCfg, err := proto.ClientTLS(cfg.Insecure, cfg.TLSFingerprint)
+	if err != nil {
+		tlsCfg = &tls.Config{InsecureSkipVerify: cfg.Insecure}
+	}
 	tr := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
 		MaxIdleConns:        16,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: cfg.Insecure},
+		TLSClientConfig:     tlsCfg,
 	}
-	return &Client{cfg: cfg, hc: &http.Client{Transport: tr}}
+	if !cfg.NoProxy {
+		tr.Proxy = http.ProxyFromEnvironment
+	}
+	ua := cfg.UserAgent
+	if ua == "" {
+		ua = "lowtide-op/" + proto.Version
+	}
+	return &Client{cfg: cfg, hc: &http.Client{Transport: tr}, ua: ua}
 }
 
 func (c *Client) call(ctx context.Context, path string, req any, resp any) error {
-	body, err := proto.Seal(c.cfg.Key, "op", req)
+	body, err := proto.Seal(c.cfg.Key, "op", "", req)
 	if err != nil {
 		return err
 	}
@@ -50,6 +64,7 @@ func (c *Client) call(ctx context.Context, path string, req any, resp any) error
 		return err
 	}
 	hr.Header.Set("Content-Type", "application/json")
+	hr.Header.Set("User-Agent", c.ua)
 	if c.cfg.Token != "" {
 		hr.Header.Set("Authorization", "Bearer "+c.cfg.Token)
 	}
@@ -72,7 +87,7 @@ func (c *Client) call(ctx context.Context, path string, req any, resp any) error
 	if resp == nil {
 		return nil
 	}
-	return proto.Open(c.cfg.Key, "op", data, resp)
+	return proto.Open(c.cfg.Key, "op", "", data, resp)
 }
 
 func (c *Client) Agents(ctx context.Context) ([]proto.AgentSummary, error) {
@@ -116,8 +131,14 @@ func (c *Client) Do(ctx context.Context, agentID, typ string, args map[string]an
 }
 
 func (c *Client) OpenTunnel(ctx context.Context, agentID, host string, port int) (string, error) {
+	return c.OpenTunnelArgs(ctx, agentID, host, port, nil)
+}
+
+// OpenTunnelArgs opens a tunnel to host:port, or a PTY session when host is
+// the sentinel "pty" (args then carry shell, term, cols and rows).
+func (c *Client) OpenTunnelArgs(ctx context.Context, agentID, host string, port int, args map[string]any) (string, error) {
 	var out proto.OpTunnelOpenResp
-	req := proto.OpTunnelOpenReq{AgentID: agentID, Host: host, Port: port}
+	req := proto.OpTunnelOpenReq{AgentID: agentID, Host: host, Port: port, Args: args}
 	if err := c.call(ctx, "/v1/op/tunnel/open", req, &out); err != nil {
 		return "", err
 	}
@@ -127,11 +148,8 @@ func (c *Client) OpenTunnel(ctx context.Context, agentID, host string, port int)
 	return out.TunnelID, nil
 }
 
-func (c *Client) TunnelSend(ctx context.Context, id string, data []byte, eof bool) error {
-	msg := proto.TMsg{TunnelID: id, EOF: eof}
-	if len(data) > 0 {
-		msg.Data = proto.EncodeB64(data)
-	}
+// TunnelSendMsg sends an arbitrary frame (data, resize, close, eof).
+func (c *Client) TunnelSendMsg(ctx context.Context, msg proto.TMsg) error {
 	var ack proto.Ack
 	if err := c.call(ctx, "/v1/op/tunnel/send", msg, &ack); err != nil {
 		return err
@@ -140,6 +158,14 @@ func (c *Client) TunnelSend(ctx context.Context, id string, data []byte, eof boo
 		return fmt.Errorf("%s", ack.Error)
 	}
 	return nil
+}
+
+func (c *Client) TunnelSend(ctx context.Context, id string, data []byte, eof bool) error {
+	msg := proto.TMsg{TunnelID: id, Kind: "data", EOF: eof}
+	if len(data) > 0 {
+		msg.Data = proto.EncodeB64(data)
+	}
+	return c.TunnelSendMsg(ctx, msg)
 }
 
 func (c *Client) TunnelRecv(ctx context.Context, id string, wait time.Duration) (proto.TMsg, error) {
